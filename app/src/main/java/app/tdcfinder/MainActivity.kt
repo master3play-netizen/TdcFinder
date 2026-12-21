@@ -116,7 +116,13 @@ class MainActivity : AppCompatActivity() {
     private fun openCamera(ctrl: USBMonitor.UsbControlBlock) {
         closeCamera()
         try {
-            val cam = UVCCamera()
+                        val ctor = UVCCamera::class.java.constructors.first()
+            val cam: UVCCamera = if (ctor.parameterCount == 0) {
+                ctor.newInstance() as UVCCamera
+            } else {
+                val arg = try { ctor.parameterTypes[0].getDeclaredConstructor().newInstance() } catch (e: Exception) { null }
+                ctor.newInstance(arg) as UVCCamera
+            }
             cam.open(ctrl)
             try {
                 cam.setPreviewSize(W, H, UVCCamera.FRAME_FORMAT_MJPEG)
