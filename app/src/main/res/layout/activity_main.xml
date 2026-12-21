@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="horizontal" android:background="#000000">
+
+    <app.tdcfinder.CameraView
+        android:id="@+id/cameraView"
+        android:layout_width="0dp" android:layout_height="match_parent"
+        android:layout_weight="1" />
+
+    <ScrollView
+        android:layout_width="280dp" android:layout_height="match_parent"
+        android:background="#1B1B1B" android:padding="12dp">
+        <LinearLayout
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <TextView android:id="@+id/status"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="Подключите эндоскоп по USB (OTG)"
+                android:textColor="#FFFFFF" android:textSize="20sp" android:textStyle="bold" />
+
+            <TextView android:id="@+id/info"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="6dp" android:textColor="#AAAAAA" android:textSize="13sp" />
+
+            <TextView style="@style/lbl" android:text="Порог тёмного (чувствительность)" />
+            <SeekBar android:id="@+id/seekDark" android:layout_width="match_parent"
+                android:layout_height="wrap_content" android:max="90" />
+
+            <TextView style="@style/lbl" android:text="Допуск по центру" />
+            <SeekBar android:id="@+id/seekTol" android:layout_width="match_parent"
+                android:layout_height="wrap_content" android:max="30" />
+
+            <TextView style="@style/lbl" android:text="Мин. размер отверстия" />
+            <SeekBar android:id="@+id/seekMin" android:layout_width="match_parent"
+                android:layout_height="wrap_content" android:max="40" />
+
+            <TextView style="@style/lbl" android:text="Макс. размер отверстия" />
+            <SeekBar android:id="@+id/seekMax" android:layout_width="match_parent"
+                android:layout_height="wrap_content" android:max="95" />
+
+            <CheckBox android:id="@+id/chkSound" android:layout_width="wrap_content"
+                android:layout_height="wrap_content" android:checked="true"
+                android:text="Звук (пищит чаще при приближении)" android:textColor="#FFFFFF" />
+            <CheckBox android:id="@+id/chkInvert" android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Отверстие светлее фона (инвертировать)" android:textColor="#FFFFFF" />
+        </LinearLayout>
+    </ScrollView>
+</LinearLayout>
