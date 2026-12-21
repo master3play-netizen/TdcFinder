@@ -4,7 +4,9 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.SurfaceTexture
+import android.graphics.Typeface
 import android.hardware.usb.UsbDevice
 import android.media.AudioManager
 import android.media.ToneGenerator
@@ -14,9 +16,21 @@ import android.os.Handler
 import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.text.InputType
+import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.ArrayAdapter
+import android.widget.Button
 import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
+import android.widget.Spinner
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -28,9 +42,9 @@ import java.nio.ByteBuffer
 
 class MainActivity : AppCompatActivity() {
 
-    // Разрешение кадра. Если ваш эндоскоп его не поддерживает - поменяйте (например 1280x720).
-    private val W = 640
-    private val H = 360
+    // Разрешение кадра (можно менять на лету через панель DEBUG)
+    private var W = 640
+    private var H = 360
 
     private lateinit var view: CameraView
     private lateinit var status: TextView
@@ -57,6 +71,11 @@ class MainActivity : AppCompatActivity() {
     private var fps = 0
     private var bestDist = 9f
 
+    // --- отладка ---
+    private var debugFormat: Int = UVCCamera.FRAME_FORMAT_YUYV
+    private var lastCtrl: USBMonitor.UsbControlBlock? = null
+    private var logView: TextView? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -64,13 +83,14 @@ class MainActivity : AppCompatActivity() {
         view = findViewById(R.id.cameraView)
         status = findViewById(R.id.status)
         info = findViewById(R.id.info)
-        bitmap = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888).also { it.setHasAlpha(false) }
-        view.bitmap = bitmap
+        recreateBitmap()
 
         tone = try { ToneGenerator(AudioManager.STREAM_ALARM, 100) } catch (e: Exception) { null }
         vibrator = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
 
         setupControls()
+        setupDebugUI()
+        log("Старт: W=$W H=$H format=${fmtName(debugFormat)}")
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
             != PackageManager.PERMISSION_GRANTED
@@ -92,7 +112,6 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         usbMonitor?.register()
-        // если эндоскоп уже подключён - запросить доступ
         ui.postDelayed({
             usbMonitor?.deviceList?.firstOrNull()?.let { usbMonitor?.requestPermission(it) }
         }, 400)
@@ -111,12 +130,172 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun recreateBitmap() {
+        bitmap = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888).also { it.setHasAlpha(false) }
+        view.bitmap = bitmap
+    }
+
+    private fun fmtName(f: Int) = if (f == UVCCamera.FRAME_FORMAT_YUYV) "YUYV" else "MJPEG"
+
+    // ---------- отладка / лог ----------
+
+    private fun log(msg: String) {
+        Log.d("UVC", msg)
+        runOnUiThread {
+            logView?.append("$msg\n")
+            (logView?.parent as? ScrollView)?.let {
+                it.post { it.fullScroll(ScrollView.FOCUS_DOWN) }
+            }
+        }
+    }
+
+    private fun setupDebugUI() {
+        val content = findViewById<ViewGroup>(android.R.id.content)
+        if (content.findViewWithTag<ViewGroup>("debugPanel") != null) return
+
+        val container = LinearLayout(this).apply {
+            tag = "debugPanel"
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xCC000000.toInt())
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            )
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(0xFF333333.toInt())
+            setPadding(16, 4, 16, 4)
+        }
+        val title = TextView(this).apply {
+            text = "DEBUG (W / H / format)"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val toggle = Button(this).apply {
+            text = "▲"
+            textSize = 12f
+            minHeight = 0
+            minWidth = 0
+            setPadding(24, 0, 24, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        header.addView(title)
+        header.addView(toggle)
+
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(8, 4, 8, 4)
+        }
+        val etW = EditText(this).apply {
+            hint = "W"
+            setText(W.toString())
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val etH = EditText(this).apply {
+            hint = "H"
+            setText(H.toString())
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val spinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_item,
+                listOf("YUYV", "MJPEG")
+            ).also { it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+            setSelection(if (debugFormat == UVCCamera.FRAME_FORMAT_YUYV) 0 else 1)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnApply = Button(this).apply {
+            text = "Apply"
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        controls.addView(etW)
+        controls.addView(etH)
+        controls.addView(spinner)
+        controls.addView(btnApply)
+
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                240
+            )
+        }
+        logView = TextView(this).apply {
+            setTextColor(Color.GREEN)
+            textSize = 10f
+            typeface = Typeface.MONOSPACE
+            setPadding(12, 8, 12, 8)
+        }
+        scroll.addView(logView)
+
+        container.addView(header)
+        container.addView(controls)
+        container.addView(scroll)
+        content.addView(container)
+
+        var expanded = true
+        toggle.setOnClickListener {
+            expanded = !expanded
+            controls.visibility = if (expanded) View.VISIBLE else View.GONE
+            scroll.visibility = if (expanded) View.VISIBLE else View.GONE
+            toggle.text = if (expanded) "▲" else "▼"
+        }
+
+        btnApply.setOnClickListener {
+            val newW = etW.text.toString().toIntOrNull()
+            val newH = etH.text.toString().toIntOrNull()
+            if (newW == null || newH == null || newW <= 0 || newH <= 0) {
+                log("Ошибка: W и H должны быть положительными числами")
+                return@setOnClickListener
+            }
+            if (newW * newH > 8_000_000) {
+                log("Слишком большой размер: ${newW}x${newH} (макс ~4K)")
+                return@setOnClickListener
+            }
+
+            debugFormat = if (spinner.selectedItemPosition == 0)
+                UVCCamera.FRAME_FORMAT_YUYV else UVCCamera.FRAME_FORMAT_MJPEG
+            val fname = fmtName(debugFormat)
+            log("=== Apply: W=$newW H=$newH format=$fname ===")
+
+            val changed = (newW != W || newH != H)
+            closeCamera()
+            W = newW
+            H = newH
+            if (changed) {
+                recreateBitmap()
+                log("Bitmap пересоздан под ${W}x${H}")
+            }
+            val ctrl = lastCtrl
+            if (ctrl == null) {
+                log("Камера не подключена — подключите эндоскоп и нажмите Apply ещё раз")
+            } else {
+                openCamera(ctrl)
+            }
+        }
+    }
+
     // ---------- камера ----------
 
     private fun openCamera(ctrl: USBMonitor.UsbControlBlock) {
+        lastCtrl = ctrl
         closeCamera()
         try {
-                        val ctor = UVCCamera::class.java.constructors.first()
+            val ctor = UVCCamera::class.java.constructors.first()
             val cam: UVCCamera = if (ctor.parameterCount == 0) {
                 ctor.newInstance() as UVCCamera
             } else {
@@ -124,19 +303,37 @@ class MainActivity : AppCompatActivity() {
                 ctor.newInstance(arg) as UVCCamera
             }
             cam.open(ctrl)
+
+            val fname = fmtName(debugFormat)
+            log("Пробую ${W}x${H} $fname ...")
             try {
-                cam.setPreviewSize(W, H, UVCCamera.FRAME_FORMAT_MJPEG)
+                cam.setPreviewSize(W, H, debugFormat)
+                log("✓ Успех: ${W}x${H} $fname")
             } catch (e: IllegalArgumentException) {
-                cam.setPreviewSize(W, H, UVCCamera.FRAME_FORMAT_YUYV)
+                log("✗ Не подошёл: ${e.message}")
+                val alt = if (debugFormat == UVCCamera.FRAME_FORMAT_YUYV)
+                    UVCCamera.FRAME_FORMAT_MJPEG else UVCCamera.FRAME_FORMAT_YUYV
+                val aname = fmtName(alt)
+                log("Пробую альтернативу ${W}x${H} $aname ...")
+                try {
+                    cam.setPreviewSize(W, H, alt)
+                    log("✓ Успех с альтернативой: ${W}x${H} $aname")
+                    debugFormat = alt
+                } catch (e2: IllegalArgumentException) {
+                    log("✗ Альтернатива тоже не подошла: ${e2.message}")
+                    throw e2
+                }
             }
-            // фиктивная поверхность: сами рисуем кадры из callback
+
             cam.setPreviewTexture(SurfaceTexture(10).apply { setDefaultBufferSize(W, H) })
             cam.setFrameCallback(IFrameCallback { buf -> onFrame(buf) }, UVCCamera.PIXEL_FORMAT_RGBX)
             cam.startPreview()
             camera = cam
             setStatus("Ищу отверстие…")
         } catch (e: Exception) {
-            setStatus("Ошибка камеры: ${e.message}")
+            val m = "Ошибка камеры: ${e.message}"
+            log("✗ $m")
+            setStatus(m)
         }
     }
 
@@ -152,6 +349,7 @@ class MainActivity : AppCompatActivity() {
     // ---------- обработка кадра (поток камеры) ----------
 
     private fun onFrame(buf: ByteBuffer) {
+        if (camera == null) return
         if (buf.capacity() < W * H * 4) return
         buf.rewind()
         bitmap.copyPixelsFromBuffer(buf)
