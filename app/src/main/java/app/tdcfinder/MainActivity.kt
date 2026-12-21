@@ -16,6 +16,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.view.Surface
 import android.view.WindowManager
+import android.widget.Button
 import android.widget.CheckBox
 import android.widget.SeekBar
 import android.widget.TextView
@@ -49,6 +50,12 @@ class MainActivity : AppCompatActivity() {
     private val detector = HoleDetector()
     private val params = Params()
     @Volatile private var bitmap: Bitmap? = null
+    private var bmpA: Bitmap? = null
+    private var bmpB: Bitmap? = null
+    private var filterOn = true
+    private var skipped = 0
+    private var sizeList: List<Any> = emptyList()
+    private var sizeIdx = -1
 
     private var tone: ToneGenerator? = null
     private var vibrator: Vibrator? = null
@@ -127,6 +134,7 @@ class MainActivity : AppCompatActivity() {
                         "onDeviceOpen" -> {
                             setStatus("Открываю камеру…")
                             setInfo(describe(helper))
+                            helper?.let { loadSizes(it) }
                             helper?.openCamera()
                         }
                         "onCameraOpen" -> onCameraOpened()
@@ -174,10 +182,20 @@ class MainActivity : AppCompatActivity() {
             }
         } catch (_: Throwable) {}
 
-        val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
-        bmp.setHasAlpha(false)
-        bitmap = bmp
-        view.bitmap = bmp
+        val a = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
+        val b = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
+        a.setHasAlpha(false); b.setHasAlpha(false)
+        bmpA = a; bmpB = b
+        bitmap = a
+        view.bitmap = a
+
+        // освободить прежнюю фиктивную поверхность (при смене размера)
+        try { dummySurface?.release() } catch (_: Throwable) {}
+        try { dummyTexture?.release() } catch (_: Throwable) {}
+        if (sizeList.isEmpty()) loadSizes(h)
+        ui.post {
+            findViewById<Button>(R.id.btnSize).text = "Размер кадра: ${W}x${H}\n(нажмите, чтобы сменить)"
+        }
 
         // фиктивная поверхность: кадры рисуем сами из callback
         val tex = SurfaceTexture(10)
@@ -259,10 +277,16 @@ class MainActivity : AppCompatActivity() {
     // ---------- обработка кадра (поток камеры) ----------
 
     private fun onFrame(buf: ByteBuffer) {
-        val bmp = bitmap ?: return
+        val a = bmpA ?: return
+        val b = bmpB ?: return
         if (buf.capacity() < W * H * 4) return
+        if (filterOn && looksCorrupt(buf)) { skipped++; return }
+        // пишем в тот буфер, который сейчас НЕ показывается
+        val target = if (bitmap === a) b else a
         buf.rewind()
-        bmp.copyPixelsFromBuffer(buf)
+        target.copyPixelsFromBuffer(buf)
+        bitmap = target
+        view.bitmap = target
         val res = detector.analyze(buf, W, H, params)
 
         // фиксация: 3 кадра подряд в допуске -> найдено; потеря: 8 кадров вне допуска
@@ -287,6 +311,41 @@ class MainActivity : AppCompatActivity() {
             view.invalidate()
             updateText(res)
         }
+    }
+
+    /** Грубый признак сбойного кадра: много ярко-зелёных пикселей (обрыв декодирования). */
+    private fun looksCorrupt(buf: ByteBuffer): Boolean {
+        val total = W * H
+        var n = 0
+        var bad = 0
+        var px = 0
+        while (px < total) {
+            val o = px * 4
+            val r = buf.get(o).toInt() and 0xFF
+            val g = buf.get(o + 1).toInt() and 0xFF
+            val bl = buf.get(o + 2).toInt() and 0xFF
+            if (g > r + 50 && g > bl + 50) bad++
+            n++
+            px += 37
+        }
+        return bad * 100 > n * 3
+    }
+
+    private fun loadSizes(h: CameraHelper) {
+        try {
+            val l = h.javaClass.getMethod("getSupportedSizeList").invoke(h) as? List<*>
+            sizeList = l?.filterNotNull() ?: emptyList()
+        } catch (_: Throwable) {}
+    }
+
+    private fun applySize(next: Any) {
+        val h = helper ?: return
+        setStatus("Размер кадра: ${readInt(next, "width")}x${readInt(next, "height")}…")
+        try { h.closeCamera() } catch (_: Throwable) {}
+        try {
+            h.javaClass.methods.firstOrNull { it.name == "setPreviewSize" && it.parameterCount == 1 }?.invoke(h, next)
+        } catch (_: Throwable) {}
+        ui.postDelayed({ try { helper?.openCamera() } catch (_: Throwable) {} }, 500)
     }
 
     private fun beep(res: Result) {
@@ -328,7 +387,7 @@ class MainActivity : AppCompatActivity() {
         )
         val d = if (res.found) "%.0f%%".format(res.dist * 100) else "—"
         info.text = "Смещение от центра: $d\nЛучшее за сеанс: " +
-            (if (bestDist < 9f) "%.0f%%".format(bestDist * 100) else "—") + "\n$fps к/с (${W}x${H})"
+            (if (bestDist < 9f) "%.0f%%".format(bestDist * 100) else "—") + "\n$fps к/с (${W}x${H})\nСбойных кадров пропущено: $skipped"
     }
 
     private fun setupControls() {
@@ -359,6 +418,16 @@ class MainActivity : AppCompatActivity() {
         findViewById<CheckBox>(R.id.chkSound).apply {
             isChecked = soundOn
             setOnCheckedChangeListener { _, c -> soundOn = c; prefs.edit().putBoolean("sound", c).apply() }
+        }
+        filterOn = prefs.getBoolean("filter", true)
+        findViewById<CheckBox>(R.id.chkFilter).apply {
+            isChecked = filterOn
+            setOnCheckedChangeListener { _, c -> filterOn = c; prefs.edit().putBoolean("filter", c).apply() }
+        }
+        findViewById<Button>(R.id.btnSize).setOnClickListener {
+            if (sizeList.isEmpty()) { setStatus("Список размеров пуст"); return@setOnClickListener }
+            sizeIdx = (sizeIdx + 1) % sizeList.size
+            applySize(sizeList[sizeIdx])
         }
         findViewById<CheckBox>(R.id.chkInvert).apply {
             isChecked = params.invert
