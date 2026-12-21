@@ -40,6 +40,13 @@
             <SeekBar android:id="@+id/seekMax" android:layout_width="match_parent"
                 android:layout_height="wrap_content" android:max="95" />
 
+            <Button android:id="@+id/btnSize"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="14dp" android:text="Размер кадра" />
+
+            <CheckBox android:id="@+id/chkFilter" android:layout_width="wrap_content"
+                android:layout_height="wrap_content" android:checked="true"
+                android:text="Отбрасывать сбойные (зелёные) кадры" android:textColor="#FFFFFF" />
             <CheckBox android:id="@+id/chkSound" android:layout_width="wrap_content"
                 android:layout_height="wrap_content" android:checked="true"
                 android:text="Звук (пищит чаще при приближении)" android:textColor="#FFFFFF" />
