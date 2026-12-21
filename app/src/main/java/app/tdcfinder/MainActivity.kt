@@ -30,7 +30,7 @@ class MainActivity : AppCompatActivity() {
 
     // Разрешение кадра. Если ваш эндоскоп его не поддерживает - поменяйте (например 1280x720).
     private val W = 640
-    private val H = 480
+    private val H = 360
 
     private lateinit var view: CameraView
     private lateinit var status: TextView
