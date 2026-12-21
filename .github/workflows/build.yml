@@ -17,7 +17,7 @@ jobs:
       - name: Accept Android licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
       - name: Build debug APK
-        run: gradle assembleDebug --stacktrace
+        run: gradle assembleDebug --console=plain > build.log 2>&1 || (grep -E "^e: |What went wrong|Could not|Unresolved" -A2 build.log | head -80; exit 1)
       - uses: actions/upload-artifact@v4
         with:
           name: TdcFinder-apk
