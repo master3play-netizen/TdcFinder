@@ -14,6 +14,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.view.Surface
 import android.view.WindowManager
 import android.widget.CheckBox
 import android.widget.SeekBar
@@ -21,14 +22,15 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.herohan.uvcapp.CameraHelper
+import com.herohan.uvcapp.ICameraHelper
 import com.serenegiant.usb.IFrameCallback
-import com.serenegiant.usb.USBMonitor
 import com.serenegiant.usb.UVCCamera
+import java.lang.reflect.Proxy
 import java.nio.ByteBuffer
 
 class MainActivity : AppCompatActivity() {
 
-    // Разрешение кадра. Если ваш эндоскоп его не поддерживает - поменяйте (например 1280x720).
     private var W = 640
     private var H = 480
 
@@ -37,11 +39,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var info: TextView
     private val ui = Handler(Looper.getMainLooper())
 
-    private var usbMonitor: USBMonitor? = null
-    private var camera: UVCCamera? = null
+    private var helper: CameraHelper? = null
+    private var dummyTexture: SurfaceTexture? = null
+    private var dummySurface: Surface? = null
+    private var selecting = false
+    private var retry = 0
+    private var sizeQueue: List<Any> = emptyList()
+
     private val detector = HoleDetector()
     private val params = Params()
-    private lateinit var bitmap: Bitmap
+    @Volatile private var bitmap: Bitmap? = null
 
     private var tone: ToneGenerator? = null
     private var vibrator: Vibrator? = null
@@ -64,76 +71,180 @@ class MainActivity : AppCompatActivity() {
         view = findViewById(R.id.cameraView)
         status = findViewById(R.id.status)
         info = findViewById(R.id.info)
-        bitmap = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888).also { it.setHasAlpha(false) }
-        view.bitmap = bitmap
 
         tone = try { ToneGenerator(AudioManager.STREAM_ALARM, 100) } catch (e: Exception) { null }
         vibrator = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
 
         setupControls()
 
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
-            != PackageManager.PERMISSION_GRANTED
-        ) ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), 1)
-
-        usbMonitor = USBMonitor(this, object : USBMonitor.OnDeviceConnectListener {
-            override fun onAttach(device: UsbDevice?) {
-                if (device != null) usbMonitor?.requestPermission(device)
-            }
-            override fun onDeviceOpen(device: UsbDevice?, ctrlBlock: USBMonitor.UsbControlBlock?, createNew: Boolean) {
-                if (ctrlBlock != null) openCamera(ctrlBlock)
-            }
-            override fun onDeviceClose(device: UsbDevice?, ctrlBlock: USBMonitor.UsbControlBlock?) { closeCamera() }
-            override fun onDetach(device: UsbDevice?) { closeCamera(); setStatus("Эндоскоп отключён") }
-            override fun onCancel(device: UsbDevice?) { setStatus("Нет разрешения на USB-устройство") }
-        })
     }
+
+    private fun cameraPermissionGranted() =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
     override fun onStart() {
         super.onStart()
-        usbMonitor?.register()
-        // если эндоскоп уже подключён - запросить доступ
-        ui.postDelayed({
-            usbMonitor?.deviceList?.firstOrNull()?.let { usbMonitor?.requestPermission(it) }
-        }, 400)
+        if (cameraPermissionGranted()) startHelper()
+        else ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), 1)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        // запускаем в любом случае: на части устройств доступ к UVC не требует этого разрешения
+        if (helper == null) startHelper()
     }
 
     override fun onStop() {
-        closeCamera()
-        usbMonitor?.unregister()
+        stopHelper()
         super.onStop()
     }
 
     override fun onDestroy() {
-        usbMonitor?.destroy()
-        usbMonitor = null
         tone?.release()
         super.onDestroy()
     }
 
-    // ---------- камера ----------
+    // ---------- камера (высокоуровневый CameraHelper) ----------
 
-    /** Размеры кадра: сначала те, что сообщает камера, потом запасные. */
-    private fun candidateSizes(cam: UVCCamera): List<Pair<Int, Int>> {
-        val reported = LinkedHashSet<Pair<Int, Int>>()
+    private fun startHelper() {
+        stopHelper()
+        selecting = false
+        retry = 0
+        sizeQueue = emptyList()
         try {
-            val list = cam.javaClass.getMethod("getSupportedSizeList").invoke(cam) as? List<*>
-            list?.forEach { sz ->
-                if (sz != null) {
-                    val w = readInt(sz, "width")
-                    val h = readInt(sz, "height")
-                    if (w > 0 && h > 0) reported.add(w to h)
+            val h = CameraHelper()
+            helper = h
+
+            // Слушатель состояний через Proxy: не зависит от точного набора методов интерфейса.
+            val cb = Proxy.newProxyInstance(
+                ICameraHelper.StateCallback::class.java.classLoader,
+                arrayOf(ICameraHelper.StateCallback::class.java)
+            ) { _, method, args ->
+                val device = args?.getOrNull(0) as? UsbDevice
+                try {
+                    when (method.name) {
+                        "onAttach" -> if (device != null) selectOnce(device)
+                        "onDeviceOpen" -> {
+                            setStatus("Открываю камеру…")
+                            setInfo(describe(helper))
+                            helper?.openCamera()
+                        }
+                        "onCameraOpen" -> onCameraOpened()
+                        "onCameraClose" -> { }
+                        "onDeviceClose" -> { }
+                        "onDetach" -> { selecting = false; setStatus("Эндоскоп отключён") }
+                        "onCancel" -> { selecting = false; setStatus("Нет разрешения на USB-устройство") }
+                        "onError" -> onCameraError(args?.getOrNull(1))
+                    }
+                } catch (e: Throwable) {
+                    setStatus("Ошибка: ${e.message ?: e.javaClass.simpleName}")
                 }
+                null
+            }
+            h.setStateCallback(cb as ICameraHelper.StateCallback)
+
+            // если эндоскоп уже подключён к моменту запуска
+            ui.postDelayed({
+                try {
+                    helper?.deviceList?.firstOrNull()?.let { selectOnce(it) }
+                } catch (_: Throwable) {}
+            }, 500)
+        } catch (e: Throwable) {
+            setStatus("Не удалось запустить камеру: ${e.message}")
+        }
+    }
+
+    private fun selectOnce(device: UsbDevice) {
+        if (selecting) return
+        selecting = true
+        helper?.selectDevice(device)
+    }
+
+    private fun onCameraOpened() {
+        val h = helper ?: return
+        h.startPreview()
+
+        // реальный размер кадра, выбранный библиотекой
+        try {
+            val size = h.javaClass.getMethod("getPreviewSize").invoke(h)
+            if (size != null) {
+                val w = readInt(size, "width")
+                val hh = readInt(size, "height")
+                if (w > 0 && hh > 0) { W = w; H = hh }
             }
         } catch (_: Throwable) {}
-        val fallback = listOf(
-            640 to 480, 320 to 240, 800 to 600, 1280 to 720, 352 to 288,
-            1024 to 768, 1280 to 960, 720 to 480, 1920 to 1080, 176 to 144
-        )
-        val all = LinkedHashSet<Pair<Int, Int>>()
-        all.addAll(reported.sortedBy { Math.abs(it.first * it.second - 640 * 480) })
-        all.addAll(fallback)
-        return all.toList()
+
+        val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
+        bmp.setHasAlpha(false)
+        bitmap = bmp
+        view.bitmap = bmp
+
+        // фиктивная поверхность: кадры рисуем сами из callback
+        val tex = SurfaceTexture(10)
+        tex.setDefaultBufferSize(W, H)
+        val surf = Surface(tex)
+        dummyTexture = tex
+        dummySurface = surf
+        h.addSurface(surf, false)
+
+        // важно: setFrameCallback только после startPreview и addSurface
+        h.setFrameCallback(IFrameCallback { buf -> onFrame(buf) }, UVCCamera.PIXEL_FORMAT_RGBX)
+        setStatus("Ищу отверстие… (${W}x${H})")
+    }
+
+    /** Если камера не открылась с размером по умолчанию - пробуем другие размеры из её списка. */
+    private fun onCameraError(err: Any?) {
+        val msg = err?.toString() ?: "неизвестная ошибка"
+        setInfo("Ошибка: $msg\n" + describe(helper))
+        val h = helper
+        if (h == null) { setStatus("Ошибка камеры: $msg"); return }
+        try {
+            if (sizeQueue.isEmpty() && retry == 0) {
+                val list = h.javaClass.getMethod("getSupportedSizeList").invoke(h) as? List<*>
+                sizeQueue = (list ?: emptyList<Any>()).filterNotNull().sortedBy {
+                    Math.abs(readInt(it, "width") * readInt(it, "height") - 640 * 480)
+                }
+            }
+            if (retry < sizeQueue.size && retry < 6) {
+                val next = sizeQueue[retry++]
+                setStatus("Пробую другой размер кадра (${readInt(next, "width")}x${readInt(next, "height")})…")
+                try { h.closeCamera() } catch (_: Throwable) {}
+                val m = h.javaClass.methods.firstOrNull { it.name == "setPreviewSize" && it.parameterCount == 1 }
+                m?.invoke(h, next)
+                ui.postDelayed({ try { helper?.openCamera() } catch (_: Throwable) {} }, 400)
+                return
+            }
+        } catch (_: Throwable) {}
+        setStatus("Ошибка камеры: $msg")
+    }
+
+    /** Что камера сообщает о себе: форматы и размеры (для диагностики). */
+    private fun describe(h: CameraHelper?): String {
+        if (h == null) return ""
+        val sb = StringBuilder()
+        try {
+            val f = h.javaClass.getMethod("getSupportedFormatList").invoke(h)
+            sb.append("Форматы: ").append(f ?: "нет данных").append('\n')
+        } catch (e: Throwable) { sb.append("Форматы: недоступно\n") }
+        try {
+            val l = h.javaClass.getMethod("getSupportedSizeList").invoke(h) as? List<*>
+            if (l == null) sb.append("Размеры: нет данных")
+            else sb.append("Размеров: ${l.size}  ").append(l.take(12).joinToString { it.toString() })
+        } catch (e: Throwable) { sb.append("Размеры: недоступно") }
+        return sb.toString().take(900)
+    }
+
+    private fun setInfo(t: String) = ui.post { info.text = t }
+
+    private fun stopHelper() {
+        try {
+            helper?.release()
+        } catch (_: Throwable) {}
+        helper = null
+        try { dummySurface?.release() } catch (_: Throwable) {}
+        try { dummyTexture?.release() } catch (_: Throwable) {}
+        dummySurface = null
+        dummyTexture = null
     }
 
     private fun readInt(o: Any, name: String): Int {
@@ -145,69 +256,13 @@ class MainActivity : AppCompatActivity() {
         return -1
     }
 
-    private fun openCamera(ctrl: USBMonitor.UsbControlBlock) {
-        closeCamera()
-        try {
-            val ctor = UVCCamera::class.java.constructors.first()
-            val cam: UVCCamera = if (ctor.parameterCount == 0) {
-                ctor.newInstance() as UVCCamera
-            } else {
-                val arg = try { ctor.parameterTypes[0].getDeclaredConstructor().newInstance() } catch (e: Exception) { null }
-                ctor.newInstance(arg) as UVCCamera
-            }
-            cam.open(ctrl)
-
-            val sizes = candidateSizes(cam)
-            var ok = false
-            var lastErr = ""
-            loop@ for ((w, h) in sizes) {
-                for (fmt in intArrayOf(UVCCamera.FRAME_FORMAT_MJPEG, UVCCamera.FRAME_FORMAT_YUYV)) {
-                    try {
-                        cam.setPreviewSize(w, h, fmt)
-                        W = w; H = h
-                        ok = true
-                        break@loop
-                    } catch (e: Exception) {
-                        lastErr = e.message ?: e.javaClass.simpleName
-                    }
-                }
-            }
-            if (!ok) {
-                cam.destroy()
-                setStatus("Не подошёл ни один размер кадра. Пробовал: " +
-                    sizes.joinToString { "${it.first}x${it.second}" } + ". Ошибка: $lastErr")
-                return
-            }
-
-            bitmap = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888).also { it.setHasAlpha(false) }
-            view.bitmap = bitmap
-
-            // фиктивная поверхность: сами рисуем кадры из callback
-            cam.setPreviewTexture(SurfaceTexture(10).apply { setDefaultBufferSize(W, H) })
-            cam.setFrameCallback(IFrameCallback { buf -> onFrame(buf) }, UVCCamera.PIXEL_FORMAT_RGBX)
-            cam.startPreview()
-            camera = cam
-            setStatus("Ищу отверстие… (${W}x${H})")
-        } catch (e: Exception) {
-            setStatus("Ошибка камеры: ${e.message}")
-        }
-    }
-
-    private fun closeCamera() {
-        try {
-            camera?.setFrameCallback(null, 0)
-            camera?.stopPreview()
-            camera?.destroy()
-        } catch (_: Exception) {}
-        camera = null
-    }
-
     // ---------- обработка кадра (поток камеры) ----------
 
     private fun onFrame(buf: ByteBuffer) {
+        val bmp = bitmap ?: return
         if (buf.capacity() < W * H * 4) return
         buf.rewind()
-        bitmap.copyPixelsFromBuffer(buf)
+        bmp.copyPixelsFromBuffer(buf)
         val res = detector.analyze(buf, W, H, params)
 
         // фиксация: 3 кадра подряд в допуске -> найдено; потеря: 8 кадров вне допуска
@@ -273,7 +328,7 @@ class MainActivity : AppCompatActivity() {
         )
         val d = if (res.found) "%.0f%%".format(res.dist * 100) else "—"
         info.text = "Смещение от центра: $d\nЛучшее за сеанс: " +
-            (if (bestDist < 9f) "%.0f%%".format(bestDist * 100) else "—") + "\n$fps к/с"
+            (if (bestDist < 9f) "%.0f%%".format(bestDist * 100) else "—") + "\n$fps к/с (${W}x${H})"
     }
 
     private fun setupControls() {
