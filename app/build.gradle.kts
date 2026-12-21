@@ -8,7 +8,7 @@ android {
     defaultConfig {
         applicationId = "app.tdcfinder"
         minSdk = 21
-        targetSdk = 34
+        targetSdk = 27
         versionCode = 1
         versionName = "1.0"
     }
